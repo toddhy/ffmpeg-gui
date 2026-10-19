@@ -2,8 +2,8 @@
 REM Navigate to the directory where the script is located
 cd /d "%~dp0"
 
-REM Run the Python script
-python video_clipper_gui.py
+REM Run the Python script without buffering so diagnostics appear immediately
+python -u video_clipper_gui.py
 
 REM If the script crashes, keep the window open so you can see the error
 if %ERRORLEVEL% neq 0 (

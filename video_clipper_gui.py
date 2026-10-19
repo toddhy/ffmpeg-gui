@@ -8,6 +8,7 @@ import json
 import math
 import shutil
 import time
+import tempfile
 
 class VideoClipperGUI:
     DEFAULT_OUTPUT_NAME = "output.mp4"
@@ -31,6 +32,7 @@ class VideoClipperGUI:
         self.preview_space_down = False
         self.preview_wndproc_callback = None
         self.preview_original_wndproc = None
+        self.output_playback_process = None
         self.current_process = None
         self.cancel_requested = False
         self.output_customized = False
@@ -191,6 +193,9 @@ class VideoClipperGUI:
                                         highlightthickness=1, highlightbackground="#333333")
         self.preview_surface.grid(row=grid_row, column=0, columnspan=3, sticky="ew", pady=(0, 6), padx=1)
         self.preview_surface.grid_propagate(False)
+        self.preview_surface.bind(
+            "<Configure>", lambda _event: self._resize_embedded_preview(), add="+"
+        )
         self.preview_image_label = tk.Label(self.preview_surface, bg="#000000")
         self.preview_image_label.place(relx=0, rely=0, relwidth=1, relheight=1)
         self.preview_placeholder = tk.Label(
@@ -656,9 +661,12 @@ class VideoClipperGUI:
         self.preview_play_btn.config(text="▶ Resume" if start_paused else "⏸ Pause")
 
         self.preview_window_title = f"Video Clipper Preview {os.getpid()}"
+        preview_width = max(1, self.preview_surface.winfo_width())
+        preview_height = max(1, self.preview_surface.winfo_height())
         cmd = [self.ffplay_path, "-ss",
                self._seconds_to_time(start_seconds, force_subseconds=True),
              "-window_title", self.preview_window_title, "-noborder",
+             "-x", str(preview_width), "-y", str(preview_height),
              "-left", "-10000", "-top", "-10000"]
         if duration is not None:
             cmd += ["-t", str(duration), "-autoexit"]
@@ -987,12 +995,14 @@ class VideoClipperGUI:
 
     def _get_active_output_target(self):
         """Return selected queue item output path, or the current output_name_var."""
-        sel = self.queue_tree.selection()
-        if sel:
-            item_id = sel[0]
-            matched = next((q for q in self.queue if str(q["id"]) == str(item_id)), None)
-            if matched and os.path.exists(matched["output"]):
-                return matched["output"]
+        queue_tree = getattr(self, "queue_tree", None)
+        if queue_tree is not None:
+            sel = queue_tree.selection()
+            if sel:
+                item_id = sel[0]
+                matched = next((q for q in self.queue if str(q["id"]) == str(item_id)), None)
+                if matched and os.path.exists(matched["output"]):
+                    return matched["output"]
         cur = self.output_name_var.get().strip()
         if cur and os.path.exists(cur):
             return cur
@@ -1003,13 +1013,24 @@ class VideoClipperGUI:
         if not target or not os.path.exists(target):
             messagebox.showwarning("Play Output", "Output file not found. Clip a video first.")
             return
+        player = self.ffplay_path.strip().strip('"')
+        if not os.path.isfile(player):
+            messagebox.showerror("Play Output", f"FFplay executable was not found:\n{player}")
+            return
         try:
+            if self.output_playback_process and self.output_playback_process.poll() is None:
+                self.output_playback_process.terminate()
+            startupinfo = None
             if os.name == "nt":
-                os.startfile(target)
-            else:
-                subprocess.Popen(["xdg-open", target])
-        except Exception as e:
-            messagebox.showerror("Error", f"Could not open file:\n{e}")
+                startupinfo = subprocess.STARTUPINFO()
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            self.output_playback_process = subprocess.Popen(
+                [player, "-autoexit", os.path.abspath(target)],
+                startupinfo=startupinfo,
+            )
+        except OSError as exc:
+            messagebox.showerror("Play Output", f"Could not start FFplay:\n{exc}")
+
     def open_output_folder(self):
         target = self._get_active_output_target()
         if not target or not os.path.exists(target):
@@ -1238,6 +1259,12 @@ class VideoClipperGUI:
     # ------------------------------------------------------------------
 
     def start_single_clip(self):
+        if hasattr(self, "log_area"):
+            self.log_area.delete(1.0, tk.END)
+            self.log("Preparing clip...")
+            self.status_var.set("Preparing clip...")
+            self.root.update_idletasks()
+
         input_path = self.input_path_var.get().strip()
         if not input_path or not os.path.exists(input_path):
             messagebox.showerror("Error", "Please select a valid input file.")
@@ -1276,7 +1303,19 @@ class VideoClipperGUI:
                 and self.paths_match(input_path, self.previous_output_input_path)
             )
             if not can_overwrite:
-                if not messagebox.askyesno("Overwrite?", f"'{output}' already exists.\n\nDo you want to overwrite it?"):
+                self.log(f"Waiting for overwrite confirmation: {output}")
+                self.root.update_idletasks()
+                was_topmost = self.root.attributes("-topmost")
+                self.root.lift()
+                self.root.attributes("-topmost", True)
+                try:
+                    overwrite = messagebox.askyesno(
+                        "Overwrite?", f"'{output}' already exists.\n\nDo you want to overwrite it?",
+                        parent=self.root
+                    )
+                finally:
+                    self.root.attributes("-topmost", was_topmost)
+                if not overwrite:
                     return
 
         item = {
@@ -1294,7 +1333,8 @@ class VideoClipperGUI:
 
         self.cancel_requested = False
         self._set_ui_state(processing=True)
-        self.log_area.delete(1.0, tk.END)
+        self.log("Starting clip process...")
+        self.log(f"Output format: {self.format_var.get()}")
         self.status_var.set("PROCESSING...")
         self.progress_var.set(0)
         self.progress_text_var.set("0%")
@@ -1302,7 +1342,11 @@ class VideoClipperGUI:
         threading.Thread(target=self._run_single_worker, args=(item,), daemon=True).start()
 
     def _run_single_worker(self, item):
-        ok = self._execute_clip_process(item)
+        try:
+            ok = self._execute_clip_process(item)
+        except Exception as exc:
+            ok = False
+            self.root.after(0, self.log, f"EXCEPTION: {exc}")
         self.root.after(0, lambda: self._on_single_complete(ok, item))
 
     def _on_single_complete(self, ok, item):
@@ -1343,6 +1387,10 @@ class VideoClipperGUI:
     def log(self, message):
         self.log_area.insert(tk.END, message + "\n")
         self.log_area.see(tk.END)
+        try:
+            print(message, flush=True)
+        except UnicodeEncodeError:
+            print(message.encode("ascii", "replace").decode("ascii"), flush=True)
 
     def _update_progress(self, pct, curr_sec, total_sec):
         self.progress_var.set(pct)
@@ -1385,14 +1433,47 @@ class VideoClipperGUI:
 
         # Case 1: GIF Export
         if item.get("format") == "GIF":
-            vf = "fps=15,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
-            cmd = [
-                ffmpeg_cmd, "-y",
-                "-ss", start_str, "-i", input_path, "-t", dur_str,
-                "-vf", vf, "-loop", "0", output
-            ]
-            self.root.after(0, self.log, f">>> Command: {subprocess.list2cmdline(cmd)}")
-            return self._run_command_with_progress(cmd, dur_sec, startupinfo)
+            palette_path = os.path.join(
+                tempfile.gettempdir(), f"video_clipper_palette_{os.getpid()}.png"
+            )
+            try:
+                palette_cmd = [
+                    ffmpeg_cmd, "-y",
+                    "-ss", start_str, "-i", input_path, "-t", f"{min(1.0, dur_sec):.3f}",
+                    "-vf", "fps=15,scale=720:-1:flags=lanczos,palettegen=stats_mode=single",
+                    "-frames:v", "1", "-update", "1",
+                    "-progress", "pipe:1", "-stats_period", "0.5",
+                    "-loglevel", "warning", "-nostdin", palette_path
+                ]
+                self.root.after(0, self.status_var.set, "GIF: building color palette...")
+                self.root.after(0, self.progress_text_var.set, "GIF: palette...")
+                self.root.after(0, self.log, f">>> Palette command: {subprocess.list2cmdline(palette_cmd)}")
+                if not self._run_command_with_progress(palette_cmd, 1.0, startupinfo):
+                    return False
+
+                filter_complex = (
+                    "[0:v]fps=15,scale=720:-1:flags=lanczos[x];"
+                    "[x][1:v]paletteuse=dither=sierra2_4a[y]"
+                )
+                cmd = [
+                    ffmpeg_cmd, "-y",
+                    "-ss", start_str, "-i", input_path, "-t", dur_str,
+                    "-loop", "1", "-i", palette_path,
+                    "-filter_complex", filter_complex, "-map", "[y]",
+                    "-an", "-t", dur_str, "-loop", "0",
+                    "-progress", "pipe:1", "-stats_period", "0.5",
+                    "-loglevel", "warning", "-nostdin", "-f", "gif", output
+                ]
+                self.root.after(0, self.status_var.set, "GIF: encoding with optimized palette...")
+                self.root.after(0, self.progress_text_var.set, "GIF: encoding...")
+                self.root.after(0, self.log, f">>> Command: {subprocess.list2cmdline(cmd)}")
+                return self._run_command_with_progress(cmd, dur_sec, startupinfo)
+            finally:
+                try:
+                    if os.path.exists(palette_path):
+                        os.remove(palette_path)
+                except OSError as exc:
+                    self.root.after(0, self.log, f"WARNING: Could not remove temporary palette: {exc}")
 
         # Case 2: MP4 Video Export
         af_filter = None
@@ -1467,14 +1548,14 @@ class VideoClipperGUI:
             if af_filter:
                 cmd += ["-af", af_filter]
 
-        cmd.append(output)
+        cmd += ["-progress", "pipe:1", "-nostats", "-loglevel", "error", output]
         self.root.after(0, self.log, f">>> Command: {subprocess.list2cmdline(cmd)}")
         return self._run_command_with_progress(cmd, dur_sec, startupinfo)
 
     def _run_command_with_progress(self, cmd, total_dur_sec, startupinfo):
         try:
             self.current_process = subprocess.Popen(
-                cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE,
+                cmd, stderr=subprocess.STDOUT, stdout=subprocess.PIPE,
                 text=True, startupinfo=startupinfo
             )
             process = self.current_process
@@ -1485,18 +1566,30 @@ class VideoClipperGUI:
                     except Exception:
                         pass
                     break
-                line = process.stderr.readline()
+                line = process.stdout.readline()
                 if not line and process.poll() is not None:
                     break
                 if line:
                     line_str = line.strip()
-                    self.root.after(0, self.log, line_str)
 
-                    time_match = re.search(r"time=(\d{2}:\d{2}:\d{2}(?:\.\d+)?)", line_str)
-                    if time_match and total_dur_sec > 0:
+                    time_match = re.search(
+                        r"(?:time|out_time)=(\d{2}:\d{2}:\d{2}(?:\.\d+)?)",
+                        line_str
+                    )
+                    if not time_match:
+                        out_time_ms_match = re.match(r"out_time_ms=(\d+)", line_str)
+                        if out_time_ms_match:
+                            curr_sec = int(out_time_ms_match.group(1)) / 1_000_000
+                            time_match = True
+                        else:
+                            curr_sec = 0.0
+                    elif time_match:
                         curr_sec = self._time_to_seconds(time_match.group(1))
+                    if time_match and total_dur_sec > 0:
                         pct = min(100.0, (curr_sec / total_dur_sec) * 100.0)
                         self.root.after(0, lambda p=pct, c=curr_sec, t=total_dur_sec: self._update_progress(p, c, t))
+                    elif not re.match(r"^(?:frame|fps|stream_|bitrate|total_size|out_time|out_time_ms|out_time_us|dup_frames|drop_frames|speed|progress)=", line_str):
+                        self.root.after(0, self.log, line_str)
 
             self.current_process = None
             if self.cancel_requested:
@@ -1513,6 +1606,8 @@ class VideoClipperGUI:
 
     def on_closing(self):
         self.stop_preview()
+        if self.output_playback_process and self.output_playback_process.poll() is None:
+            self.output_playback_process.terminate()
         self.cancel_processing()
         self.root.destroy()
 
