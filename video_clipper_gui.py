@@ -1,5 +1,6 @@
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk, scrolledtext
+from dataclasses import dataclass
 import subprocess
 import os
 import threading
@@ -10,36 +11,180 @@ import shutil
 import time
 import tempfile
 
+try:
+    import vlc
+except Exception:
+    vlc = None
+
+
+@dataclass
+class ClipRequest:
+    input_path: str
+    start: str
+    end: str
+    duration: float
+    output: str
+    format: str
+    normalize: bool
+    lufs: str
+    mute: bool
+    hw_accel: bool
+
+
+@dataclass
+class PlayerState:
+    source: str | None = None
+    position: float = 0.0
+    duration: float = 0.0
+    clip_end: float = 0.0
+    paused: bool = False
+    rate: float = 1.0
+    muted: bool = False
+    volume: int = 100
+    fullscreen: bool = False
+
+
+class VLCPlayerController:
+    def __init__(self, hwnd: int | None = None) -> None:
+        self.hwnd = hwnd
+        self._instance = None
+        self._player = None
+        self._available = False
+        self._init_error: str | None = None
+        self._init_vlc()
+
+    def _init_vlc(self) -> None:
+        if vlc is None:
+            self._init_error = "python-vlc is not installed."
+            return
+        try:
+            self._instance = vlc.Instance("--no-video-title-show", "--quiet")
+            self._player = self._instance.media_player_new()
+            if self.hwnd is not None:
+                self.bind_window(self.hwnd)
+            self._available = True
+        except Exception as exc:
+            self._init_error = str(exc)
+            self._instance = None
+            self._player = None
+            self._available = False
+
+    @property
+    def available(self) -> bool:
+        return self._available and self._player is not None
+
+    @property
+    def init_error(self) -> str | None:
+        return self._init_error
+
+    def bind_window(self, hwnd: int) -> None:
+        self.hwnd = hwnd
+        if not self._player:
+            return
+        if os.name == "nt":
+            self._player.set_hwnd(hwnd)
+        else:
+            self._player.set_xwindow(hwnd)
+
+    def load(self, path: str, start_seconds: float = 0.0, paused: bool = False) -> bool:
+        if not self.available or self._instance is None:
+            return False
+        media = self._instance.media_new(path)
+        if start_seconds > 0:
+            media.add_option(f"start-time={start_seconds:.3f}")
+        self._player.set_media(media)
+        if self.hwnd is not None:
+            self.bind_window(self.hwnd)
+        result = self._player.play()
+        if paused:
+            self._player.set_pause(1)
+        return result == 0
+
+    def toggle_pause(self) -> bool:
+        if not self.available:
+            return False
+        self._player.pause()
+        return bool(self._player.get_state() == vlc.State.Paused)
+
+    def seek_relative(self, delta_seconds: float) -> None:
+        if not self.available:
+            return
+        current = self.get_position_seconds()
+        length = self.get_length_seconds()
+        target = max(0.0, current + delta_seconds)
+        if length > 0:
+            target = min(length, target)
+        self._player.set_time(int(target * 1000))
+
+    def seek_ratio(self, ratio: float) -> None:
+        if not self.available:
+            return
+        clamped = max(0.0, min(1.0, ratio))
+        self._player.set_position(clamped)
+
+    def set_rate(self, rate: float) -> None:
+        if not self.available:
+            return
+        self._player.set_rate(rate)
+
+    def toggle_mute(self) -> bool:
+        if not self.available:
+            return False
+        self._player.audio_toggle_mute()
+        return bool(self._player.audio_get_mute())
+
+    def set_volume(self, volume: int) -> None:
+        if not self.available:
+            return
+        self._player.audio_set_volume(max(0, min(100, int(volume))))
+
+    def get_position_seconds(self) -> float:
+        if not self.available:
+            return 0.0
+        ms = self._player.get_time()
+        return max(0.0, ms / 1000.0) if ms is not None and ms >= 0 else 0.0
+
+    def get_length_seconds(self) -> float:
+        if not self.available:
+            return 0.0
+        ms = self._player.get_length()
+        return max(0.0, ms / 1000.0) if ms is not None and ms >= 0 else 0.0
+
+    def stop(self) -> None:
+        if not self._player:
+            return
+        try:
+            self._player.stop()
+        except Exception:
+            pass
+
+
 class VideoClipperGUI:
     DEFAULT_OUTPUT_NAME = "output.mp4"
+    PLAYBACK_RATES = (0.25, 0.5, 1.0, 1.25, 1.5, 2.0)
 
     def __init__(self, root):
         self.root = root
         self.previous_output_path = None
         self.previous_output_input_path = None
-        self.preview_process = None
-        self.preview_stop_event = threading.Event()
-        self.preview_image = None
+        self.player_state = PlayerState()
+        self.vlc_player = VLCPlayerController()
+        self._vlc_poll_job = None
+        self._fullscreen_active = False
+        self._pre_fullscreen_geometry = None
+        self._timeline_dragging = False
         self.preview_position = 0.0
         self.preview_source = None
         self.preview_duration = 0.0
         self.preview_end_position = 0.0
-        self.preview_started_at = 0.0
-        self.preview_window_title = ""
-        self.preview_window_handle = None
         self.preview_paused = False
-        self.preview_slider_dragging = False
-        self.preview_space_down = False
-        self.preview_wndproc_callback = None
-        self.preview_original_wndproc = None
         self.output_playback_process = None
         self.current_process = None
         self.cancel_requested = False
         self.output_customized = False
         self.video_duration = 0.0
-        self.queue = []
-        self.next_queue_id = 1
         self.is_processing = False
+        self._advanced_drawer_open = False
 
         self.root.title("Video Clipper Pro")
         available_height = max(600, root.winfo_screenheight() - 80)
@@ -79,9 +224,7 @@ class VideoClipperGUI:
         self.main_frame.pack(fill=tk.BOTH, expand=True)
 
         self._build_ui()
-        self.root.bind_all("<KeyPress-space>", self._on_spacebar)
-        self.root.bind_class("Button", "<KeyPress-space>", self._on_spacebar)
-        self.root.bind_class("TButton", "<KeyPress-space>", self._on_spacebar)
+        self._bind_shortcuts()
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
 
     def find_binary(self, name):
@@ -188,16 +331,11 @@ class VideoClipperGUI:
         self.preview_video_btn.pack(side=tk.RIGHT, padx=2)
         grid_row += 1
 
-        # Embedded playback surface for the full input video.
+        # Embedded VLC playback surface for the full input video.
         self.preview_surface = tk.Frame(self.main_frame, bg="#000000", width=760, height=260,
                                         highlightthickness=1, highlightbackground="#333333")
         self.preview_surface.grid(row=grid_row, column=0, columnspan=3, sticky="ew", pady=(0, 6), padx=1)
         self.preview_surface.grid_propagate(False)
-        self.preview_surface.bind(
-            "<Configure>", lambda _event: self._resize_embedded_preview(), add="+"
-        )
-        self.preview_image_label = tk.Label(self.preview_surface, bg="#000000")
-        self.preview_image_label.place(relx=0, rely=0, relwidth=1, relheight=1)
         self.preview_placeholder = tk.Label(
             self.preview_surface, text="Select a video, then click Preview Video",
             bg="#000000", fg="#777777", font=("Segoe UI", 11)
@@ -212,39 +350,61 @@ class VideoClipperGUI:
                  )
         grid_row += 1
 
+        self._build_timeline_scrubber(grid_row)
+        grid_row += 1
+
         self.preview_controls = tk.Frame(self.main_frame, bg="#1e1e1e")
         self.preview_controls.grid(row=grid_row, column=0, columnspan=3, sticky="ew", pady=(0, 6))
-        self.preview_seek_scale = tk.Scale(
-            self.preview_controls, from_=0, to=100, orient=tk.HORIZONTAL,
-            showvalue=False, resolution=0.1, length=260, highlightthickness=0,
-            bg="#1e1e1e", fg="#4dcfff", troughcolor="#333333",
-            activebackground="#4dcfff", sliderrelief="flat", bd=0,
-            command=self._preview_slider_changed
-        )
-        self.preview_seek_scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 8))
-        self.preview_seek_scale.bind("<ButtonPress-1>", self._start_preview_slider_drag, add="+")
-        self.preview_seek_scale.bind("<ButtonRelease-1>", self._seek_preview_slider, add="+")
-        for text, delta in (("⏮ -10s", -10), ("◀ -1s", -1), ("+1s ▶", 1), ("+10s ⏭", 10)):
-            tk.Button(self.preview_controls, text=text, bg="#252525", fg="#aaaaaa",
-                      activebackground="#3a3a3a", activeforeground="#ffffff",
-                      font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
-                      padx=8, pady=3, cursor="hand2",
-                      command=lambda amount=delta: self._seek_preview(amount)).pack(side=tk.LEFT, padx=2)
         self.preview_play_btn = tk.Button(self.preview_controls, text="▶ Play",
                                           bg="#1a3a4a", fg="#4dcfff", activebackground="#254a60",
                                           font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
                                           padx=8, pady=3, cursor="hand2", command=self._toggle_preview_pause)
-        self.preview_play_btn.pack(side=tk.LEFT, padx=(8, 2))
-        tk.Button(self.preview_controls, text="Set Start Here", bg="#1a4a2e", fg="#4dff91",
-              activebackground="#27723f", activeforeground="#ffffff",
-              font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
-              padx=7, pady=3, cursor="hand2",
-              command=self._set_start_to_preview).pack(side=tk.LEFT, padx=(8, 2))
+        self.preview_play_btn.pack(side=tk.LEFT, padx=(2, 4))
+        for text, delta in (("⏮ -10s", -10), ("◀ -1s", -1), ("+1s ▶", 1), ("+10s ⏭", 10)):
+            tk.Button(self.preview_controls, text=text, bg="#252525", fg="#aaaaaa",
+                      activebackground="#3a3a3a", activeforeground="#ffffff",
+                      font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
+                      padx=6, pady=3, cursor="hand2",
+                      command=lambda amount=delta: self._seek_preview(amount)).pack(side=tk.LEFT, padx=1)
+        tk.Label(self.preview_controls, text="Speed:", bg="#1e1e1e", fg="#888888",
+                 font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=(8, 2))
+        self.speed_var = tk.StringVar(value="1.0x")
+        self.speed_combo = ttk.Combobox(
+            self.preview_controls, textvariable=self.speed_var, width=5, state="readonly",
+            values=[f"{r}x" for r in self.PLAYBACK_RATES]
+        )
+        self.speed_combo.pack(side=tk.LEFT, padx=2)
+        self.speed_combo.bind("<<ComboboxSelected>>", self._on_rate_selected)
+        self.mute_btn = tk.Button(self.preview_controls, text="🔊", bg="#252525", fg="#aaaaaa",
+                                  activebackground="#3a3a3a", font=("Segoe UI", 8, "bold"),
+                                  relief="flat", bd=0, padx=6, pady=3, cursor="hand2",
+                                  command=self._toggle_mute)
+        self.mute_btn.pack(side=tk.LEFT, padx=(6, 2))
+        self.volume_var = tk.IntVar(value=100)
+        self.volume_scale = tk.Scale(
+            self.preview_controls, from_=0, to=100, orient=tk.HORIZONTAL,
+            showvalue=False, length=70, variable=self.volume_var,
+            bg="#1e1e1e", fg="#4dcfff", troughcolor="#333333",
+            highlightthickness=0, sliderrelief="flat", bd=0,
+            command=self._on_volume_changed
+        )
+        self.volume_scale.pack(side=tk.LEFT, padx=2)
+        self.fullscreen_btn = tk.Button(self.preview_controls, text="⛶ Fullscreen",
+                                        bg="#252525", fg="#aaaaaa", activebackground="#3a3a3a",
+                                        font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
+                                        padx=6, pady=3, cursor="hand2",
+                                        command=self._toggle_fullscreen_preview)
+        self.fullscreen_btn.pack(side=tk.LEFT, padx=(6, 2))
         tk.Button(self.preview_controls, text="Set End Here", bg="#4a2e1a", fg="#ffd966",
-              activebackground="#724a27", activeforeground="#ffffff",
-              font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
-              padx=7, pady=3, cursor="hand2",
-              command=self._set_end_to_preview).pack(side=tk.LEFT, padx=2)
+                  activebackground="#724a27", activeforeground="#ffffff",
+                  font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
+                  padx=7, pady=3, cursor="hand2",
+                  command=self._set_end_to_preview).pack(side=tk.RIGHT, padx=2)
+        tk.Button(self.preview_controls, text="Set Start Here", bg="#1a4a2e", fg="#4dff91",
+                  activebackground="#27723f", activeforeground="#ffffff",
+                  font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
+                  padx=7, pady=3, cursor="hand2",
+                  command=self._set_start_to_preview).pack(side=tk.RIGHT, padx=2)
         grid_row += 1
 
         # --- Output Filename & Directory ---
@@ -261,70 +421,6 @@ class VideoClipperGUI:
                   command=self.auto_generate_output_path).pack(side=tk.LEFT, padx=(0, 4))
         self.output_browse_btn = ttk.Button(out_btn_box, text="Save As…", command=self.browse_output)
         self.output_browse_btn.pack(side=tk.LEFT)
-        grid_row += 1
-
-        # --- FFmpeg Path ---
-        ttk.Label(self.main_frame, text="FFmpeg Path:").grid(row=grid_row, column=0, sticky="w", pady=3)
-        self.ffmpeg_path_var = tk.StringVar(value=self.ffmpeg_path)
-        self.ffmpeg_entry = ttk.Entry(self.main_frame, textvariable=self.ffmpeg_path_var)
-        self.ffmpeg_entry.grid(row=grid_row, column=1, padx=5, pady=3, sticky="ew")
-        self.ffmpeg_browse_btn = ttk.Button(self.main_frame, text="Locate", command=self.browse_ffmpeg)
-        self.ffmpeg_browse_btn.grid(row=grid_row, column=2, padx=5, pady=3)
-        grid_row += 1
-
-        # --- Options (Audio, Format, GPU) ---
-        opts_frame = tk.Frame(self.main_frame, bg="#252525", bd=0, highlightthickness=1,
-                              highlightbackground="#3a3a3a")
-        opts_frame.grid(row=grid_row, column=0, columnspan=3, sticky="ew", pady=(4, 6), ipady=4)
-
-        # Normalization (disabled by default)
-        self.normalize_var = tk.BooleanVar(value=False)
-        norm_chk = tk.Checkbutton(
-            opts_frame, text="Normalize volume (loudnorm)",
-            variable=self.normalize_var, bg="#252525", fg="#ffffff", selectcolor="#1e1e1e",
-            activebackground="#252525", activeforeground="#ffffff", font=("Segoe UI", 9),
-            cursor="hand2", command=self._toggle_normalize
-        )
-        norm_chk.pack(side=tk.LEFT, padx=(10, 4))
-
-        tk.Label(opts_frame, text="Target:", bg="#252525", fg="#aaaaaa", font=("Segoe UI", 8)).pack(side=tk.LEFT)
-        self.lufs_var = tk.StringVar(value="-14")
-        self.lufs_entry = tk.Entry(opts_frame, textvariable=self.lufs_var, width=5, bg="#333333",
-                                   fg="#ffffff", insertbackground="white", font=("Segoe UI", 9),
-                                   relief="flat", state="normal", disabledbackground="#2a2a2a",
-                                   disabledforeground="#666666")
-        self.lufs_entry.pack(side=tk.LEFT, padx=(3, 2))
-        tk.Label(opts_frame, text="LUFS", bg="#252525", fg="#aaaaaa", font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=(0, 10))
-
-        # Mute audio checkbox
-        self.mute_var = tk.BooleanVar(value=False)
-        mute_chk = tk.Checkbutton(
-            opts_frame, text="Mute audio (-an)", variable=self.mute_var,
-            bg="#252525", fg="#ffffff", selectcolor="#1e1e1e",
-            activebackground="#252525", activeforeground="#ffffff", font=("Segoe UI", 9),
-            cursor="hand2", command=self._toggle_mute
-        )
-        mute_chk.pack(side=tk.LEFT, padx=(0, 12))
-
-        # Format selector: MP4 vs GIF
-        tk.Label(opts_frame, text="Format:", bg="#252525", fg="#aaaaaa", font=("Segoe UI", 9)).pack(side=tk.LEFT)
-        self.format_var = tk.StringVar(value="MP4")
-        for fmt in ("MP4", "GIF"):
-            tk.Radiobutton(opts_frame, text=fmt, variable=self.format_var, value=fmt,
-                           bg="#252525", fg="#ffffff", selectcolor="#1e1e1e",
-                           activebackground="#252525", activeforeground="#ffffff",
-                           font=("Segoe UI", 9, "bold" if fmt == "MP4" else "normal"),
-                           command=self._on_format_change).pack(side=tk.LEFT, padx=3)
-
-        # Hardware Acceleration checkbox
-        self.hw_accel_var = tk.BooleanVar(value=False)
-        hw_chk = tk.Checkbutton(
-            opts_frame, text="GPU / HW Accel", variable=self.hw_accel_var,
-            bg="#252525", fg="#ffd966", selectcolor="#1e1e1e",
-            activebackground="#252525", activeforeground="#ffd966", font=("Segoe UI", 9),
-            cursor="hand2"
-        )
-        hw_chk.pack(side=tk.RIGHT, padx=(0, 10))
         grid_row += 1
 
         # --- Primary Action Bar: Start Clipping + Cancel ---
@@ -382,15 +478,84 @@ class VideoClipperGUI:
             cursor="hand2", command=self.rename_previous_output
         )
         self.rename_btn.pack(side=tk.LEFT)
+
+        self.advanced_toggle_btn = tk.Button(
+            action_frame, text="▸ Advanced & Console",
+            bg="#252525", fg="#aaaaaa", activebackground="#333333", activeforeground="#ffffff",
+            font=("Segoe UI", 9, "bold"), relief="flat", bd=0, padx=10, pady=5,
+            cursor="hand2", command=self._toggle_advanced_drawer
+        )
+        self.advanced_toggle_btn.pack(side=tk.RIGHT)
         grid_row += 1
 
-        # --- Log Area ---
-        ttk.Label(self.main_frame, text="FFmpeg Console Output:").grid(row=grid_row, column=0, sticky="w", pady=(2, 0))
-        grid_row += 1
+        # --- Collapsible Advanced & Console Drawer (collapsed by default) ---
+        self.advanced_drawer_row = grid_row
+        self.advanced_drawer_frame = tk.Frame(self.main_frame, bg="#1e1e1e")
+        self.advanced_drawer_frame.columnconfigure(1, weight=1)
+        self.advanced_drawer_frame.rowconfigure(3, weight=1)
 
-        self.log_area = scrolledtext.ScrolledText(self.main_frame, height=5, bg="#121212", fg="#00ff00",
+        # FFmpeg Path
+        ttk.Label(self.advanced_drawer_frame, text="FFmpeg Path:").grid(row=0, column=0, sticky="w", pady=3)
+        self.ffmpeg_path_var = tk.StringVar(value=self.ffmpeg_path)
+        self.ffmpeg_entry = ttk.Entry(self.advanced_drawer_frame, textvariable=self.ffmpeg_path_var)
+        self.ffmpeg_entry.grid(row=0, column=1, padx=5, pady=3, sticky="ew")
+        self.ffmpeg_browse_btn = ttk.Button(self.advanced_drawer_frame, text="Locate", command=self.browse_ffmpeg)
+        self.ffmpeg_browse_btn.grid(row=0, column=2, padx=5, pady=3)
+
+        # Options (Audio, Format, GPU)
+        opts_frame = tk.Frame(self.advanced_drawer_frame, bg="#252525", bd=0, highlightthickness=1,
+                              highlightbackground="#3a3a3a")
+        opts_frame.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(4, 6), ipady=4)
+
+        self.normalize_var = tk.BooleanVar(value=False)
+        norm_chk = tk.Checkbutton(
+            opts_frame, text="Normalize volume (loudnorm)",
+            variable=self.normalize_var, bg="#252525", fg="#ffffff", selectcolor="#1e1e1e",
+            activebackground="#252525", activeforeground="#ffffff", font=("Segoe UI", 9),
+            cursor="hand2", command=self._toggle_normalize
+        )
+        norm_chk.pack(side=tk.LEFT, padx=(10, 4))
+
+        tk.Label(opts_frame, text="Target:", bg="#252525", fg="#aaaaaa", font=("Segoe UI", 8)).pack(side=tk.LEFT)
+        self.lufs_var = tk.StringVar(value="-14")
+        self.lufs_entry = tk.Entry(opts_frame, textvariable=self.lufs_var, width=5, bg="#333333",
+                                   fg="#ffffff", insertbackground="white", font=("Segoe UI", 9),
+                                   relief="flat", state="normal", disabledbackground="#2a2a2a",
+                                   disabledforeground="#666666")
+        self.lufs_entry.pack(side=tk.LEFT, padx=(3, 2))
+        tk.Label(opts_frame, text="LUFS", bg="#252525", fg="#aaaaaa", font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=(0, 10))
+
+        self.mute_var = tk.BooleanVar(value=False)
+        mute_chk = tk.Checkbutton(
+            opts_frame, text="Mute audio (-an)", variable=self.mute_var,
+            bg="#252525", fg="#ffffff", selectcolor="#1e1e1e",
+            activebackground="#252525", activeforeground="#ffffff", font=("Segoe UI", 9),
+            cursor="hand2", command=self._toggle_mute
+        )
+        mute_chk.pack(side=tk.LEFT, padx=(0, 12))
+
+        tk.Label(opts_frame, text="Format:", bg="#252525", fg="#aaaaaa", font=("Segoe UI", 9)).pack(side=tk.LEFT)
+        self.format_var = tk.StringVar(value="MP4")
+        for fmt in ("MP4", "GIF"):
+            tk.Radiobutton(opts_frame, text=fmt, variable=self.format_var, value=fmt,
+                           bg="#252525", fg="#ffffff", selectcolor="#1e1e1e",
+                           activebackground="#252525", activeforeground="#ffffff",
+                           font=("Segoe UI", 9, "bold" if fmt == "MP4" else "normal"),
+                           command=self._on_format_change).pack(side=tk.LEFT, padx=3)
+
+        self.hw_accel_var = tk.BooleanVar(value=False)
+        hw_chk = tk.Checkbutton(
+            opts_frame, text="GPU / HW Accel", variable=self.hw_accel_var,
+            bg="#252525", fg="#ffd966", selectcolor="#1e1e1e",
+            activebackground="#252525", activeforeground="#ffd966", font=("Segoe UI", 9),
+            cursor="hand2"
+        )
+        hw_chk.pack(side=tk.RIGHT, padx=(0, 10))
+
+        ttk.Label(self.advanced_drawer_frame, text="FFmpeg Console Output:").grid(row=2, column=0, sticky="w", pady=(2, 0))
+        self.log_area = scrolledtext.ScrolledText(self.advanced_drawer_frame, height=5, bg="#121212", fg="#00ff00",
                                                   font=("Consolas", 9), insertbackground="white")
-        self.log_area.grid(row=grid_row, column=0, columnspan=3, sticky="nsew", pady=4)
+        self.log_area.grid(row=3, column=0, columnspan=3, sticky="nsew", pady=4)
         grid_row += 1
 
         # --- Status Label ---
@@ -400,8 +565,20 @@ class VideoClipperGUI:
         self.status_label.grid(row=grid_row, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         # Layout weight
-        self.main_frame.rowconfigure(grid_row - 1, weight=1)
         self.main_frame.columnconfigure(1, weight=1)
+
+    def _toggle_advanced_drawer(self) -> None:
+        self._advanced_drawer_open = not self._advanced_drawer_open
+        if self._advanced_drawer_open:
+            self.advanced_drawer_frame.grid(
+                row=self.advanced_drawer_row, column=0, columnspan=3, sticky="nsew", pady=(2, 4)
+            )
+            self.main_frame.rowconfigure(self.advanced_drawer_row, weight=1)
+            self.advanced_toggle_btn.config(text="▾ Advanced & Console")
+        else:
+            self.advanced_drawer_frame.grid_remove()
+            self.main_frame.rowconfigure(self.advanced_drawer_row, weight=0)
+            self.advanced_toggle_btn.config(text="▸ Advanced & Console")
 
     # ------------------------------------------------------------------
     # Timestamp & Math Helpers (Sub-second support)
@@ -615,333 +792,318 @@ class VideoClipperGUI:
     # In-App Preview (ffplay re-parented into Tk)
     # ------------------------------------------------------------------
 
+    def _build_timeline_scrubber(self, grid_row):
+        self.timeline_canvas = tk.Canvas(
+            self.main_frame, height=26, bg="#252525", highlightthickness=1,
+            highlightbackground="#333333", cursor="hand2"
+        )
+        self.timeline_canvas.grid(row=grid_row, column=0, columnspan=3, sticky="ew", pady=(0, 4), padx=1)
+        self.timeline_canvas.bind("<Configure>", lambda _e: self._draw_timeline())
+        self.timeline_canvas.bind("<ButtonPress-1>", self._on_timeline_click)
+        self.timeline_canvas.bind("<B1-Motion>", self._on_timeline_drag)
+        self.timeline_canvas.bind("<ButtonRelease-1>", self._on_timeline_release)
+
+    def _draw_timeline(self):
+        if not hasattr(self, "timeline_canvas"):
+            return
+        c = self.timeline_canvas
+        c.delete("all")
+        w = max(1, c.winfo_width())
+        h = max(1, c.winfo_height())
+        duration = self.preview_duration or self.video_duration or 0.0
+        # Track background
+        c.create_rectangle(6, h // 2 - 3, w - 6, h // 2 + 3, fill="#3a3a3a", outline="")
+        if duration <= 0:
+            return
+        usable = max(1, w - 12)
+        s = max(0.0, min(duration, self._time_to_seconds(self.start_time_var.get())))
+        e = max(0.0, min(duration, self._time_to_seconds(self.end_time_var.get())))
+        sx = 6 + (s / duration) * usable
+        ex = 6 + (e / duration) * usable
+        # Shaded clip span
+        if ex > sx:
+            c.create_rectangle(sx, h // 2 - 5, ex, h // 2 + 5, fill="#2563eb", outline="")
+        # In/Out markers
+        c.create_line(sx, 2, sx, h - 2, fill="#4dff91", width=2)
+        c.create_line(ex, 2, ex, h - 2, fill="#ffd966", width=2)
+        # Playhead marker
+        pos = max(0.0, min(duration, self.preview_position))
+        px = 6 + (pos / duration) * usable
+        c.create_line(px, 0, px, h, fill="#4dcfff", width=2)
+        c.create_oval(px - 4, h // 2 - 4, px + 4, h // 2 + 4, fill="#4dcfff", outline="#ffffff")
+
+    def _timeline_ratio_from_event(self, event):
+        w = max(1, self.timeline_canvas.winfo_width())
+        usable = max(1, w - 12)
+        return max(0.0, min(1.0, (event.x - 6) / usable))
+
+    def _on_timeline_click(self, event):
+        self._timeline_dragging = True
+        self._seek_to_ratio(self._timeline_ratio_from_event(event))
+
+    def _on_timeline_drag(self, event):
+        if self._timeline_dragging:
+            self._seek_to_ratio(self._timeline_ratio_from_event(event))
+
+    def _on_timeline_release(self, event):
+        if self._timeline_dragging:
+            self._timeline_dragging = False
+            self._seek_to_ratio(self._timeline_ratio_from_event(event))
+
+    def _seek_to_ratio(self, ratio):
+        duration = self.preview_duration or self.video_duration or 0.0
+        if duration <= 0:
+            return
+        self.preview_position = duration * ratio
+        self.player_state.position = self.preview_position
+        if self.vlc_player.available:
+            self.vlc_player.seek_ratio(ratio)
+        self.preview_time_var.set(
+            f"{self._seconds_to_time(self.preview_position)} / {self._seconds_to_time(duration)}"
+        )
+        self._draw_timeline()
+
+    def _bind_shortcuts(self):
+        self.root.bind("<space>", self._on_shortcut_space)
+        self.root.bind("<Left>", lambda _e: self._on_shortcut_seek(-5))
+        self.root.bind("<Right>", lambda _e: self._on_shortcut_seek(5))
+        self.root.bind("<Shift-Left>", lambda _e: self._on_shortcut_seek(-1))
+        self.root.bind("<Shift-Right>", lambda _e: self._on_shortcut_seek(1))
+        self.root.bind("<Control-Left>", lambda _e: self._on_shortcut_seek(-30))
+        self.root.bind("<Control-Right>", lambda _e: self._on_shortcut_seek(30))
+        self.root.bind("<bracketleft>", lambda _e: self._on_shortcut_rate(-1))
+        self.root.bind("<bracketright>", lambda _e: self._on_shortcut_rate(1))
+        self.root.bind("<m>", lambda _e: self._on_shortcut_mute())
+        self.root.bind("<M>", lambda _e: self._on_shortcut_mute())
+        self.root.bind("<f>", lambda _e: self._on_shortcut_fullscreen())
+        self.root.bind("<F>", lambda _e: self._on_shortcut_fullscreen())
+        self.root.bind("<F11>", self._toggle_fullscreen_preview)
+        self.root.bind("<Escape>", self._on_escape_key)
+
+    def _focus_in_text_widget(self):
+        widget = self.root.focus_get()
+        if widget is None:
+            return False
+        return widget.winfo_class() in ("Entry", "TEntry", "Text")
+
+    def _on_shortcut_space(self, _event=None):
+        if self._focus_in_text_widget():
+            return None
+        self._toggle_preview_pause()
+        return "break"
+
+    def _on_shortcut_seek(self, delta_seconds):
+        if self._focus_in_text_widget():
+            return None
+        self._seek_preview(delta_seconds)
+        return "break"
+
+    def _on_shortcut_rate(self, direction):
+        if self._focus_in_text_widget():
+            return None
+        self._cycle_playback_rate(direction)
+        return "break"
+
+    def _on_shortcut_mute(self):
+        if self._focus_in_text_widget():
+            return None
+        self._toggle_mute()
+        return "break"
+
+    def _on_shortcut_fullscreen(self):
+        if self._focus_in_text_widget():
+            return None
+        self._toggle_fullscreen_preview()
+        return "break"
+
+    def _on_escape_key(self, _event=None):
+        if self._fullscreen_active:
+            self._toggle_fullscreen_preview()
+            return "break"
+        return None
+
+    def _cycle_playback_rate(self, direction: int) -> None:
+        rates = list(self.PLAYBACK_RATES)
+        current = self.player_state.rate
+        try:
+            idx = rates.index(current)
+        except ValueError:
+            idx = rates.index(1.0)
+        new_idx = max(0, min(len(rates) - 1, idx + direction))
+        new_rate = rates[new_idx]
+        self.player_state.rate = new_rate
+        if hasattr(self, "speed_var"):
+            self.speed_var.set(f"{new_rate}x")
+        if self.vlc_player.available:
+            self.vlc_player.set_rate(new_rate)
+
+    def _on_rate_selected(self, _event=None):
+        raw = self.speed_var.get().rstrip("x")
+        try:
+            rate = float(raw)
+        except ValueError:
+            return
+        self.player_state.rate = rate
+        if self.vlc_player.available:
+            self.vlc_player.set_rate(rate)
+
+    def _toggle_mute(self):
+        if self.vlc_player.available:
+            muted = self.vlc_player.toggle_mute()
+        else:
+            muted = not self.player_state.muted
+        self.player_state.muted = muted
+        if hasattr(self, "mute_btn"):
+            self.mute_btn.config(text="🔇" if muted else "🔊")
+
+    def _on_volume_changed(self, value):
+        vol = int(float(value))
+        self.player_state.volume = vol
+        if self.vlc_player.available:
+            self.vlc_player.set_volume(vol)
+
+    def _toggle_fullscreen_preview(self, _event=None):
+        self._fullscreen_active = not self._fullscreen_active
+        self.player_state.fullscreen = self._fullscreen_active
+        if self._fullscreen_active:
+            self._pre_fullscreen_geometry = self.root.geometry()
+            self.root.attributes("-fullscreen", True)
+            if hasattr(self, "fullscreen_btn"):
+                self.fullscreen_btn.config(text="🗗 Exit Full")
+        else:
+            self.root.attributes("-fullscreen", False)
+            if self._pre_fullscreen_geometry:
+                self.root.geometry(self._pre_fullscreen_geometry)
+            if hasattr(self, "fullscreen_btn"):
+                self.fullscreen_btn.config(text="⛶ Fullscreen")
+
     def preview_video(self):
         input_path = self.input_path_var.get().strip()
         if not input_path or not os.path.exists(input_path):
             messagebox.showwarning("Preview", "Please select a valid input video.")
             return
-
         self.preview_end_position = 0.0
-        self._start_preview(input_path, 0.0, None, "full video")
+        self._start_vlc_preview(input_path, 0.0, 0.0, "full video")
 
     def preview_clip(self):
         input_path = self.input_path_var.get().strip()
         if not input_path or not os.path.exists(input_path):
             messagebox.showwarning("Preview", "Please select a valid input video.")
             return
-
         s = self._time_to_seconds(self.start_time_var.get())
         e = self._time_to_seconds(self.end_time_var.get())
         if e <= s:
             messagebox.showwarning("Preview", "End time must be greater than Start time.")
             return
-        self._start_preview(input_path, s, e - s, "clip")
+        self.preview_end_position = e
+        self._start_vlc_preview(input_path, s, e, "clip")
 
-    def _start_preview(self, input_path, start_seconds, duration, description, start_paused=False):
-        self._stop_preview_process(show_placeholder=False)
+    def _start_vlc_preview(self, input_path, start_seconds, clip_end_seconds, description):
+        if not self.vlc_player.available:
+            err = self.vlc_player.init_error or "VLC playback engine is unavailable."
+            messagebox.showerror("VLC Preview Error", f"Could not initialize VLC player:\n{err}")
+            return
+        self._cancel_vlc_poll()
         self.preview_surface.update_idletasks()
-
-        start_seconds = max(0.0, float(start_seconds))
-        if self.video_duration > 0:
-            start_seconds = min(start_seconds, max(0.0, self.video_duration - 0.01))
-        if duration is None and self.preview_end_position > start_seconds:
-            duration = self.preview_end_position - start_seconds
-        elif duration is not None:
-            self.preview_end_position = start_seconds + duration
-        self.preview_stop_event.clear()
-        self.preview_position = start_seconds
-        self.preview_paused = start_paused
-        self.preview_space_down = False
-        self.preview_window_handle = None
+        self.vlc_player.bind_window(self.preview_surface.winfo_id())
+        self.preview_placeholder.place_forget()
         self.preview_source = input_path
-        self.preview_duration = duration or self.video_duration or self._time_to_seconds(self.end_time_var.get())
-        self.preview_time_var.set(
-            f"{self._seconds_to_time(start_seconds)} / {self._seconds_to_time(self.preview_duration)}"
-        )
-        self.preview_play_btn.config(text="▶ Resume" if start_paused else "⏸ Pause")
+        self.preview_position = max(0.0, float(start_seconds))
+        self.preview_end_position = max(0.0, float(clip_end_seconds))
+        self.preview_duration = self.video_duration or self._time_to_seconds(self.end_time_var.get())
+        self.preview_paused = False
+        self.player_state.source = input_path
+        self.player_state.position = self.preview_position
+        self.player_state.duration = self.preview_duration
+        self.player_state.clip_end = self.preview_end_position
+        self.player_state.paused = False
 
-        self.preview_window_title = f"Video Clipper Preview {os.getpid()}"
-        preview_width = max(1, self.preview_surface.winfo_width())
-        preview_height = max(1, self.preview_surface.winfo_height())
-        cmd = [self.ffplay_path, "-ss",
-               self._seconds_to_time(start_seconds, force_subseconds=True),
-             "-window_title", self.preview_window_title, "-noborder",
-             "-x", str(preview_width), "-y", str(preview_height),
-             "-left", "-10000", "-top", "-10000"]
-        if duration is not None:
-            cmd += ["-t", str(duration), "-autoexit"]
-        cmd.append(input_path)
-        try:
-            self.preview_placeholder.place_forget()
-            startupinfo = None
-            if os.name == "nt":
-                startupinfo = subprocess.STARTUPINFO()
-                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            self.preview_process = subprocess.Popen(
-                cmd, startupinfo=startupinfo
-            )
-            self.preview_started_at = time.monotonic()
-            threading.Thread(target=self._embed_ffplay_window,
-                             args=(self.preview_process,), daemon=True).start()
-            self.root.after(100, self._update_preview_clock)
-            self.status_var.set(f"Previewing {description} with audio in the clipper window...")
-        except Exception as ex:
-            self.preview_placeholder.place(relx=0.5, rely=0.5, anchor="center")
-            messagebox.showerror("Preview Error", f"Could not start FFmpeg preview:\n{ex}")
+        self.vlc_player.load(input_path, start_seconds=self.preview_position, paused=False)
+        self.vlc_player.set_rate(self.player_state.rate)
+        self.vlc_player.set_volume(self.player_state.volume)
+        self.preview_play_btn.config(text="⏸ Pause")
+        self.status_var.set(f"Previewing {description} with VLC...")
+        self._poll_vlc_player()
 
-    def _embed_ffplay_window(self, process):
-        if os.name != "nt":
-            self.root.after(0, self._preview_embed_failed)
-            return
-        import ctypes
-
-        user32 = ctypes.windll.user32
-        user32.FindWindowW.restype = ctypes.c_size_t
-        window_handle = None
-        for _ in range(60):
-            if self.preview_stop_event.is_set() or process.poll() is not None:
-                return
-            window_handle = user32.FindWindowW(None, self.preview_window_title)
-            if window_handle:
-                break
-            time.sleep(0.05)
-        if not window_handle or self.preview_stop_event.is_set():
-            if not self.preview_stop_event.is_set():
-                self.root.after(0, self._preview_embed_failed)
-            return
-        self.root.after(0, self._attach_ffplay_window, window_handle)
-
-    def _preview_embed_failed(self):
-        if self.preview_process and self.preview_process.poll() is None:
-            self.preview_process.terminate()
-        self.preview_process = None
-        self.preview_placeholder.place(relx=0.5, rely=0.5, anchor="center")
-        messagebox.showerror("Preview Error", "Could not embed the audio/video player in the clipper window.")
-
-    def _attach_ffplay_window(self, window_handle):
-        if not self.preview_process or self.preview_stop_event.is_set():
-            return
-        import ctypes
-
-        user32 = ctypes.windll.user32
-        user32.SetParent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        user32.SetParent.restype = ctypes.c_void_p
-        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        user32.InvalidateRect.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool]
-        user32.UpdateWindow.argtypes = [ctypes.c_void_p]
-        self.preview_window_handle = window_handle
-        parent_handle = self.preview_surface.winfo_id()
-        user32.SetParent(ctypes.c_void_p(window_handle), ctypes.c_void_p(parent_handle))
-        get_style = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
-        set_style = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
-        get_style.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        get_style.restype = ctypes.c_ssize_t
-        set_style.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
-        set_style.restype = ctypes.c_ssize_t
-        style = get_style(window_handle, -16)
-        style = (style & ~0x00CF0000) | 0x40000000
-        set_style(ctypes.c_void_p(window_handle), -16, style)
-        self._install_preview_key_handler(window_handle)
-        self._resize_embedded_preview(window_handle)
-        user32.ShowWindow(ctypes.c_void_p(window_handle), 5)
-        user32.InvalidateRect(ctypes.c_void_p(window_handle), None, True)
-        user32.UpdateWindow(ctypes.c_void_p(window_handle))
-        if self.preview_paused:
-            self.root.after(100, self._pause_embedded_preview)
-
-    def _pause_embedded_preview(self):
-        if self.preview_process and self.preview_window_handle and self.preview_paused:
-            import ctypes
-
-            user32 = ctypes.windll.user32
-            user32.PostMessageW(self.preview_window_handle, 0x0100, ord("P"), 0)
-            user32.PostMessageW(self.preview_window_handle, 0x0101, ord("P"), 0)
-
-    def _install_preview_key_handler(self, window_handle):
-        import ctypes
-
-        user32 = ctypes.windll.user32
-        result_type = ctypes.c_ssize_t
-        callback_type = ctypes.WINFUNCTYPE(
-            result_type, ctypes.c_void_p, ctypes.c_uint,
-            ctypes.c_size_t, ctypes.c_ssize_t
-        )
-        self.preview_wndproc_callback = callback_type(self._preview_window_proc)
-        set_proc = user32.SetWindowLongPtrW
-        set_proc.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-        set_proc.restype = ctypes.c_void_p
-        self.preview_original_wndproc = set_proc(
-            ctypes.c_void_p(window_handle), -4,
-            ctypes.cast(self.preview_wndproc_callback, ctypes.c_void_p)
-        )
-
-    def _preview_window_proc(self, window_handle, message, wparam, lparam):
-        import ctypes
-
-        user32 = ctypes.windll.user32
-        call_proc = user32.CallWindowProcW
-        call_proc.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint,
-                              ctypes.c_size_t, ctypes.c_ssize_t]
-        call_proc.restype = ctypes.c_ssize_t
-        return call_proc(
-            self.preview_original_wndproc, ctypes.c_void_p(window_handle),
-            message, wparam, lparam
-        )
-
-    def _restore_preview_key_handler(self):
-        if self.preview_window_handle and self.preview_original_wndproc:
-            import ctypes
-
-            user32 = ctypes.windll.user32
-            set_proc = user32.SetWindowLongPtrW
-            set_proc.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
-            set_proc.restype = ctypes.c_void_p
-            set_proc(ctypes.c_void_p(self.preview_window_handle), -4,
-                     self.preview_original_wndproc)
-        self.preview_wndproc_callback = None
-        self.preview_original_wndproc = None
-
-    def _resize_embedded_preview(self, window_handle=None):
-        if os.name != "nt":
-            return
-        import ctypes
-
-        if window_handle is None:
-            user32 = ctypes.windll.user32
-            user32.FindWindowW.restype = ctypes.c_size_t
-            window_handle = user32.FindWindowW(None, self.preview_window_title)
-        if window_handle:
-            self.preview_surface.update_idletasks()
-            user32 = ctypes.windll.user32
-            user32.MoveWindow.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
-                                          ctypes.c_int, ctypes.c_int, ctypes.c_bool]
-            user32.MoveWindow(
-                ctypes.c_void_p(window_handle), 0, 0, self.preview_surface.winfo_width(),
-                self.preview_surface.winfo_height(), True
-            )
-
-    def _update_preview_clock(self):
-        if not self.preview_process or self.preview_process.poll() is not None:
-            if self.preview_process:
-                self.preview_process = None
-            self.preview_play_btn.config(text="▶ Play")
-            return
-        if os.name == "nt":
-            import ctypes
-
-            space_down = bool(ctypes.windll.user32.GetAsyncKeyState(0x20) & 0x8000)
-            if space_down and not self.preview_space_down:
-                self.preview_space_down = True
-                self.preview_paused = not self.preview_paused
-                self.preview_started_at = time.monotonic()
-                self.preview_play_btn.config(
-                    text="▶ Resume" if self.preview_paused else "⏸ Pause"
-                )
-            elif not space_down:
-                self.preview_space_down = False
-        if self.preview_paused:
-            self.root.after(100, self._update_preview_clock)
-            return
-        self.preview_position = self.preview_position + (time.monotonic() - self.preview_started_at)
-        self.preview_started_at = time.monotonic()
-        if self.preview_duration > 0:
-            self.preview_position = min(self.preview_position, self.preview_duration)
-        self.preview_time_var.set(
-            f"{self._seconds_to_time(self.preview_position)} / {self._seconds_to_time(self.preview_duration)}"
-        )
-        if self.preview_duration > 0 and not self.preview_slider_dragging:
-            self.preview_seek_scale.set(self.preview_position / self.preview_duration * 100)
-        self.root.after(100, self._update_preview_clock)
-
-    def _preview_slider_changed(self, value):
-        if not self.preview_slider_dragging or self.preview_duration <= 0:
-            return
-        position = self.preview_duration * float(value) / 100.0
-        self.preview_time_var.set(
-            f"{self._seconds_to_time(position)} / {self._seconds_to_time(self.preview_duration)}"
-        )
-
-    def _start_preview_slider_drag(self, _event=None):
-        self.preview_slider_dragging = True
-        if self.preview_process and self.preview_process.poll() is None and not self.preview_paused:
-            self._toggle_preview_pause()
-
-    def _seek_preview_slider(self, _event=None):
-        self.preview_slider_dragging = False
-        if self.preview_duration <= 0:
-            return
-        position = self.preview_duration * self.preview_seek_scale.get() / 100.0
-        input_path = self.preview_source or self.input_path_var.get().strip()
-        if input_path and os.path.exists(input_path):
-            self._start_preview(input_path, position, None, "video")
-
-    def _on_spacebar(self, _event=None):
-        self.preview_space_down = True
-        if self.preview_process and self.preview_process.poll() is None:
-            self._toggle_preview_pause()
-        return "break"
-
-    def _set_start_to_preview(self):
-        if not self.preview_source or not self.preview_process:
-            messagebox.showinfo("Set Start", "Preview the video first, then set the start time.")
-            return
-        self.start_time_var.set(self._seconds_to_time(self.preview_position, force_subseconds=True))
-
-    def _set_end_to_preview(self):
-        if not self.preview_source or not self.preview_process:
-            messagebox.showinfo("Set End", "Preview the video first, then set the end time.")
-            return
-        self.end_time_var.set(self._seconds_to_time(self.preview_position, force_subseconds=True))
-
-    def _seek_preview(self, delta_seconds):
-        input_path = self.preview_source or self.input_path_var.get().strip()
-        if not input_path or not os.path.exists(input_path):
-            messagebox.showwarning("Preview", "Please select a valid input video.")
-            return
-        duration = self.preview_end_position or self.video_duration
-        position = max(0.0, self.preview_position + delta_seconds)
-        if duration > 0:
-            position = min(position, max(0.0, duration - 0.01))
-        self._start_preview(input_path, position, None, "video")
-
-    def _toggle_preview_pause(self):
-        if self.preview_process and self.preview_process.poll() is None and self.preview_window_handle:
-            if self.preview_paused:
-                input_path = self.preview_source or self.input_path_var.get().strip()
-                if input_path and os.path.exists(input_path):
-                    self._start_preview(input_path, self.preview_position, None, "video")
-                    self.preview_space_down = True
-                return
-            if os.name == "nt":
-                import ctypes
-
-                user32 = ctypes.windll.user32
-                user32.PostMessageW(self.preview_window_handle, 0x0100, ord("P"), 0)
-                user32.PostMessageW(self.preview_window_handle, 0x0101, ord("P"), 0)
-            self.preview_paused = not self.preview_paused
-            self.preview_started_at = time.monotonic()
-            self.preview_play_btn.config(text="▶ Resume" if self.preview_paused else "⏸ Pause")
-            return
-        input_path = self.preview_source or self.input_path_var.get().strip()
-        if input_path and os.path.exists(input_path):
-            self._start_preview(input_path, self.preview_position, None, "video")
-
-    def _stop_preview_process(self, show_placeholder=True):
-        self.preview_stop_event.set()
-        self._restore_preview_key_handler()
-        if self.preview_process and self.preview_process.poll() is None:
+    def _cancel_vlc_poll(self):
+        if self._vlc_poll_job is not None:
             try:
-                self.preview_process.terminate()
+                self.root.after_cancel(self._vlc_poll_job)
             except Exception:
                 pass
-        self.preview_process = None
-        self.preview_window_handle = None
-        self.preview_paused = False
-        if show_placeholder and hasattr(self, "preview_placeholder"):
-            self.preview_placeholder.place(relx=0.5, rely=0.5, anchor="center")
+            self._vlc_poll_job = None
+
+    def _poll_vlc_player(self) -> None:
+        if not self.vlc_player.available or not self.preview_source:
+            self._vlc_poll_job = None
+            return
+        if not self._timeline_dragging:
+            pos = self.vlc_player.get_position_seconds()
+            length = self.vlc_player.get_length_seconds()
+            if length > 0:
+                self.preview_duration = length
+                self.player_state.duration = length
+            self.preview_position = pos
+            self.player_state.position = pos
+            self.preview_time_var.set(
+                f"{self._seconds_to_time(pos)} / {self._seconds_to_time(self.preview_duration)}"
+            )
+            self._draw_timeline()
+            if self.preview_end_position > 0 and pos >= self.preview_end_position:
+                self.stop_preview()
+                self.status_var.set("Clip preview finished.")
+                return
+        self._vlc_poll_job = self.root.after(100, self._poll_vlc_player)
+
+    def _set_start_to_preview(self):
+        if not self.preview_source:
+            messagebox.showinfo("Set Start", "Preview the video first, then set the start time.")
+            return
+        pos = self.vlc_player.get_position_seconds() if self.vlc_player.available else self.preview_position
+        self.start_time_var.set(self._seconds_to_time(pos, force_subseconds=True))
+        self._draw_timeline()
+
+    def _set_end_to_preview(self):
+        if not self.preview_source:
+            messagebox.showinfo("Set End", "Preview the video first, then set the end time.")
+            return
+        pos = self.vlc_player.get_position_seconds() if self.vlc_player.available else self.preview_position
+        self.end_time_var.set(self._seconds_to_time(pos, force_subseconds=True))
+        self._draw_timeline()
+
+    def _seek_preview(self, delta_seconds):
+        if not self.preview_source:
+            input_path = self.input_path_var.get().strip()
+            if input_path and os.path.exists(input_path):
+                self._start_vlc_preview(input_path, max(0.0, delta_seconds), 0.0, "full video")
+            return
+        if self.vlc_player.available:
+            self.vlc_player.seek_relative(delta_seconds)
+            self.preview_position = self.vlc_player.get_position_seconds()
+        else:
+            self.preview_position = max(0.0, self.preview_position + delta_seconds)
+        self._draw_timeline()
+
+    def _toggle_preview_pause(self):
+        if not self.preview_source:
+            input_path = self.input_path_var.get().strip()
+            if input_path and os.path.exists(input_path):
+                self.preview_video()
+            return
+        if self.vlc_player.available:
+            self.preview_paused = self.vlc_player.toggle_pause()
+        else:
+            self.preview_paused = not self.preview_paused
+        self.player_state.paused = self.preview_paused
+        self.preview_play_btn.config(text="▶ Resume" if self.preview_paused else "⏸ Pause")
 
     def stop_preview(self):
-        self._stop_preview_process(show_placeholder=True)
+        self._cancel_vlc_poll()
+        self.vlc_player.stop()
+        self.preview_paused = False
+        self.player_state.paused = False
+        if hasattr(self, "preview_placeholder"):
+            self.preview_placeholder.place(relx=0.5, rely=0.5, anchor="center")
         if hasattr(self, "preview_play_btn"):
             self.preview_play_btn.config(text="▶ Play")
 
@@ -994,15 +1156,7 @@ class VideoClipperGUI:
     # ------------------------------------------------------------------
 
     def _get_active_output_target(self):
-        """Return selected queue item output path, or the current output_name_var."""
-        queue_tree = getattr(self, "queue_tree", None)
-        if queue_tree is not None:
-            sel = queue_tree.selection()
-            if sel:
-                item_id = sel[0]
-                matched = next((q for q in self.queue if str(q["id"]) == str(item_id)), None)
-                if matched and os.path.exists(matched["output"]):
-                    return matched["output"]
+        """Return the current output_name_var if it exists, or previous_output_path."""
         cur = self.output_name_var.get().strip()
         if cur and os.path.exists(cur):
             return cur
@@ -1085,10 +1239,6 @@ class VideoClipperGUI:
                 self.previous_output_path = new_path
                 if self.output_name_var.get() == old_path:
                     self.output_name_var.set(new_path)
-                # Update in queue if present
-                for q in self.queue:
-                    if q["output"] == old_path:
-                        q["output"] = new_path
                 self.log(f">>> Renamed to: {new_path}")
                 dialog.destroy()
             except OSError as e:
@@ -1104,155 +1254,6 @@ class VideoClipperGUI:
                   command=do_rename).pack(side=tk.LEFT)
         dialog.bind("<Return>", lambda _: do_rename())
         dialog.bind("<Escape>", lambda _: dialog.destroy())
-
-    # ------------------------------------------------------------------
-    # Batch Queue Management
-    # ------------------------------------------------------------------
-
-    def add_to_queue(self):
-        input_path = self.input_path_var.get().strip()
-        if not input_path or not os.path.exists(input_path):
-            messagebox.showerror("Queue Error", "Please select a valid input video.")
-            return
-
-        s_str = self.start_time_var.get()
-        e_str = self.end_time_var.get()
-        if not self.validate_time(s_str) or not self.validate_time(e_str):
-            messagebox.showerror("Queue Error", "Invalid time format.")
-            return
-
-        s = self._time_to_seconds(s_str)
-        e = self._time_to_seconds(e_str)
-        if e <= s:
-            messagebox.showerror("Queue Error", "End time must be greater than Start time.")
-            return
-
-        out_path = self.output_name_var.get().strip()
-        if not out_path:
-            messagebox.showerror("Queue Error", "Please specify an output filename.")
-            return
-        if not self.output_matches_format(out_path, self.format_var.get()):
-            messagebox.showerror("Queue Error", "GIF clips must use a .gif output; video clips cannot use .gif.")
-            return
-        if any(self.paths_match(out_path, queued["output"]) for queued in self.queue):
-            messagebox.showerror("Queue Error", "Each queued clip must have a unique output path.")
-            return
-
-        item = {
-            "id": self.next_queue_id,
-            "input_path": input_path,
-            "start": s_str,
-            "end": e_str,
-            "duration": e - s,
-            "output": out_path,
-            "format": self.format_var.get(),
-            "normalize": self.normalize_var.get(),
-            "lufs": self.lufs_var.get(),
-            "mute": self.mute_var.get(),
-            "hw_accel": self.hw_accel_var.get(),
-            "status": "Pending"
-        }
-        self.next_queue_id += 1
-        self.queue.append(item)
-        self.queue_tree.insert("", tk.END, iid=str(item["id"]), values=(
-            item["id"],
-            os.path.basename(input_path),
-            f"{s_str} -> {e_str}",
-            f"{item['duration']:.1f}s",
-            item["format"],
-            item["status"]
-        ))
-        self.process_queue_btn.config(text=f"⚡ Process Queue ({len(self.queue)})")
-        self.status_var.set(f"Added clip to queue ({len(self.queue)} total)")
-
-    def remove_from_queue(self):
-        sel = self.queue_tree.selection()
-        if not sel:
-            return
-        for item_id in sel:
-            self.queue = [q for q in self.queue if str(q["id"]) != str(item_id)]
-            self.queue_tree.delete(item_id)
-        self.process_queue_btn.config(text=f"⚡ Process Queue ({len(self.queue)})" if self.queue else "⚡ Process Queue")
-
-    def clear_queue(self):
-        self.queue.clear()
-        for item in self.queue_tree.get_children():
-            self.queue_tree.delete(item)
-        self.process_queue_btn.config(text="⚡ Process Queue")
-
-    def _on_queue_double_click(self, event):
-        sel = self.queue_tree.selection()
-        if not sel:
-            return
-        item_id = sel[0]
-        matched = next((q for q in self.queue if str(q["id"]) == str(item_id)), None)
-        if not matched:
-            return
-        if os.path.exists(matched["output"]):
-            self.play_output()
-        else:
-            self.input_path_var.set(matched["input_path"])
-            self.start_time_var.set(matched["start"])
-            self.end_time_var.set(matched["end"])
-            self.output_name_var.set(matched["output"])
-            self.format_var.set(matched["format"])
-            self.normalize_var.set(matched["normalize"])
-            self.mute_var.set(matched["mute"])
-            self.hw_accel_var.set(matched["hw_accel"])
-            self.status_var.set(f"Loaded clip #{matched['id']} into editor")
-
-    def start_batch_queue(self):
-        if not self.queue:
-            messagebox.showinfo("Queue", "Queue is empty. Add clips first.")
-            return
-        if self.is_processing:
-            return
-
-        existing_outputs = [item["output"] for item in self.queue if os.path.exists(item["output"])]
-        if existing_outputs and not messagebox.askyesno(
-                "Overwrite?",
-                f"{len(existing_outputs)} queued output(s) already exist.\n\nOverwrite them?"):
-            return
-
-        self.cancel_requested = False
-        self._set_ui_state(processing=True)
-        threading.Thread(target=self._run_batch_worker, daemon=True).start()
-
-    def _run_batch_worker(self):
-        total = len(self.queue)
-        success_count = 0
-
-        for idx, item in enumerate(self.queue):
-            if self.cancel_requested:
-                break
-            if item["status"] == "Done":
-                success_count += 1
-                continue
-
-            self.root.after(0, lambda i=item["id"]: self.queue_tree.set(str(i), "status", "Processing..."))
-            self.root.after(0, lambda i=idx, t=total: self.status_var.set(f"Batch: Processing {i+1} of {t}..."))
-
-            ok = self._execute_clip_process(item)
-            if ok:
-                success_count += 1
-                item["status"] = "Done"
-                self.previous_output_path = item["output"]
-                self.previous_output_input_path = item["input_path"]
-                self.root.after(0, lambda i=item["id"]: self.queue_tree.set(str(i), "status", "Done"))
-            else:
-                item["status"] = "Failed"
-                self.root.after(0, lambda i=item["id"]: self.queue_tree.set(str(i), "status", "Failed"))
-
-        self.root.after(0, lambda: self._on_batch_complete(success_count, total))
-
-    def _on_batch_complete(self, success_count, total):
-        self._set_ui_state(processing=False)
-        if self.cancel_requested:
-            self.status_var.set("Batch processing cancelled.")
-            messagebox.showwarning("Cancelled", f"Batch cancelled.\n{success_count} of {total} completed.")
-        else:
-            self.status_var.set(f"Batch completed: {success_count}/{total} succeeded")
-            messagebox.showinfo("Batch Complete", f"Finished processing batch queue:\n{success_count} of {total} clips saved.")
 
     # ------------------------------------------------------------------
     # Single Clip Action

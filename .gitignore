@@ -17,6 +17,10 @@ capture.ps1
 *.wav
 *.mp4
 
+.venv/
 __pycache__/
+.pytest_cache/
 
 *.pyc
+implementation_plan.md
+repomix-output.md
