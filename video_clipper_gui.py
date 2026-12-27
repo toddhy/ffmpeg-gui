@@ -172,6 +172,8 @@ class VideoClipperGUI:
         self._vlc_poll_job = None
         self._fullscreen_active = False
         self._pre_fullscreen_geometry = None
+        self._hidden_for_fullscreen = []
+        self._pre_fullscreen_padding = None
         self._timeline_dragging = False
         self.preview_position = 0.0
         self.preview_source = None
@@ -238,6 +240,22 @@ class VideoClipperGUI:
         if os.path.exists(cwd_bin):
             return cwd_bin
         return shutil.which(f"{name}{ext}") or name
+
+    def find_vlc(self):
+        """Locate VLC Media Player executable."""
+        found = shutil.which("vlc")
+        if found:
+            return found
+        if os.name == "nt":
+            candidates = [
+                os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "VideoLAN", "VLC", "vlc.exe"),
+                os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "VideoLAN", "VLC", "vlc.exe"),
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "VideoLAN", "VLC", "vlc.exe"),
+            ]
+            for path in candidates:
+                if path and os.path.isfile(path):
+                    return path
+        return None
 
     def _build_ui(self):
         grid_row = 0
@@ -332,6 +350,7 @@ class VideoClipperGUI:
         grid_row += 1
 
         # Embedded VLC playback surface for the full input video.
+        self.preview_surface_row = grid_row
         self.preview_surface = tk.Frame(self.main_frame, bg="#000000", width=760, height=260,
                                         highlightthickness=1, highlightbackground="#333333")
         self.preview_surface.grid(row=grid_row, column=0, columnspan=3, sticky="ew", pady=(0, 6), padx=1)
@@ -344,10 +363,11 @@ class VideoClipperGUI:
         grid_row += 1
 
         self.preview_time_var = tk.StringVar(value="00:00:00 / 00:00:00")
-        tk.Label(self.main_frame, textvariable=self.preview_time_var, bg="#1e1e1e",
-                 fg="#888888", font=("Segoe UI", 8)).grid(
-                     row=grid_row, column=0, columnspan=3, sticky="e", padx=6, pady=(0, 2)
-                 )
+        self.preview_time_label = tk.Label(self.main_frame, textvariable=self.preview_time_var, bg="#1e1e1e",
+                                           fg="#888888", font=("Segoe UI", 8))
+        self.preview_time_label.grid(
+            row=grid_row, column=0, columnspan=3, sticky="e", padx=6, pady=(0, 2)
+        )
         grid_row += 1
 
         self._build_timeline_scrubber(grid_row)
@@ -745,6 +765,7 @@ class VideoClipperGUI:
             self.output_customized = False
             self.video_info_var.set("Probing video information...")
             threading.Thread(target=self._probe_video, args=(file_path,), daemon=True).start()
+        self.root.focus_set()
 
     def _probe_video(self, file_path):
         if not os.path.exists(file_path):
@@ -865,6 +886,8 @@ class VideoClipperGUI:
 
     def _bind_shortcuts(self):
         self.root.bind("<space>", self._on_shortcut_space)
+        self.root.bind_class("TButton", "<Key-space>", self._on_shortcut_space)
+        self.root.bind_class("Button", "<Key-space>", self._on_shortcut_space)
         self.root.bind("<Left>", lambda _e: self._on_shortcut_seek(-5))
         self.root.bind("<Right>", lambda _e: self._on_shortcut_seek(5))
         self.root.bind("<Shift-Left>", lambda _e: self._on_shortcut_seek(-1))
@@ -967,15 +990,42 @@ class VideoClipperGUI:
         self.player_state.fullscreen = self._fullscreen_active
         if self._fullscreen_active:
             self._pre_fullscreen_geometry = self.root.geometry()
+            self._pre_fullscreen_padding = self.main_frame.cget("padding")
+            keep_visible = {
+                self.preview_surface,
+                self.preview_time_label,
+                self.timeline_canvas,
+                self.preview_controls,
+            }
+            self._hidden_for_fullscreen = [
+                widget for widget in self.main_frame.grid_slaves()
+                if widget not in keep_visible
+            ]
+            for widget in self._hidden_for_fullscreen:
+                widget.grid_remove()
+            self.main_frame.rowconfigure(self.advanced_drawer_row, weight=0)
+            self.main_frame.configure(padding=0)
+            self.main_frame.rowconfigure(self.preview_surface_row, weight=1)
+            self.preview_surface.grid_configure(sticky="nsew", pady=0, padx=0)
             self.root.attributes("-fullscreen", True)
             if hasattr(self, "fullscreen_btn"):
                 self.fullscreen_btn.config(text="🗗 Exit Full")
+            self.root.update_idletasks()
         else:
             self.root.attributes("-fullscreen", False)
+            self.main_frame.configure(padding=self._pre_fullscreen_padding or "15")
+            self.main_frame.rowconfigure(self.preview_surface_row, weight=0)
+            self.preview_surface.grid_configure(sticky="ew", pady=(0, 6), padx=1)
+            if self._advanced_drawer_open:
+                self.main_frame.rowconfigure(self.advanced_drawer_row, weight=1)
+            for widget in self._hidden_for_fullscreen:
+                widget.grid()
+            self._hidden_for_fullscreen = []
             if self._pre_fullscreen_geometry:
                 self.root.geometry(self._pre_fullscreen_geometry)
             if hasattr(self, "fullscreen_btn"):
                 self.fullscreen_btn.config(text="⛶ Fullscreen")
+            self.root.update_idletasks()
 
     def preview_video(self):
         input_path = self.input_path_var.get().strip()
@@ -1167,23 +1217,24 @@ class VideoClipperGUI:
         if not target or not os.path.exists(target):
             messagebox.showwarning("Play Output", "Output file not found. Clip a video first.")
             return
-        player = self.ffplay_path.strip().strip('"')
-        if not os.path.isfile(player):
-            messagebox.showerror("Play Output", f"FFplay executable was not found:\n{player}")
+        vlc_exe = self.find_vlc()
+        if not vlc_exe or not os.path.isfile(vlc_exe):
+            messagebox.showerror(
+                "Play Output",
+                "VLC Media Player was not found.\nInstall VLC or add it to your PATH."
+            )
             return
         try:
             if self.output_playback_process and self.output_playback_process.poll() is None:
                 self.output_playback_process.terminate()
-            startupinfo = None
-            if os.name == "nt":
-                startupinfo = subprocess.STARTUPINFO()
-                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             self.output_playback_process = subprocess.Popen(
-                [player, "-autoexit", os.path.abspath(target)],
-                startupinfo=startupinfo,
+                [vlc_exe, os.path.abspath(target)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
         except OSError as exc:
-            messagebox.showerror("Play Output", f"Could not start FFplay:\n{exc}")
+            messagebox.showerror("Play Output", f"Could not start VLC:\n{exc}")
 
     def open_output_folder(self):
         target = self._get_active_output_target()
