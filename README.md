@@ -4,8 +4,9 @@ GUI for FFmpeg video trimming with an embedded VLC (`python-vlc`) player preview
 
 ## Setup
 
-1. Install **VLC Media Player** matching your Python architecture (64-bit VLC for 64-bit Python).
-2. Create and populate the virtual environment:
+1. Download [ffmpeg](https://ffmpeg.org/download.html) and unzip to project folder. 
+2. Install **VLC Media Player** matching your Python architecture (64-bit VLC for 64-bit Python).
+3. Create and populate the virtual environment:
 
 ```powershell
 python -m venv .venv
@@ -13,7 +14,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-3. Run the app (or launch `video_capture.bat`, which prefers `.venv\Scripts\python.exe`):
+4. Run the app (or launch `video_capture.bat`, which prefers `.venv\Scripts\python.exe`):
 
 ```powershell
 .\.venv\Scripts\python.exe -u video_clipper_gui.py
