@@ -87,3 +87,62 @@ def test_playback_rates_cycling():
     assert gui.player_state.rate == VideoClipperGUI.PLAYBACK_RATES[-1]
     gui._cycle_playback_rate(-10)
     assert gui.player_state.rate == VideoClipperGUI.PLAYBACK_RATES[0]
+
+
+def test_volume_shortcut_adjustment_is_clamped():
+    class DummyVolumeVar:
+        def set(self, value):
+            self.value = value
+
+    class DummyVLC:
+        available = False
+
+    gui = object.__new__(VideoClipperGUI)
+    gui.player_state = PlayerState(volume=98)
+    gui.volume_var = DummyVolumeVar()
+    gui.vlc_player = DummyVLC()
+
+    gui._adjust_volume(5)
+    assert gui.player_state.volume == 100
+    assert gui.volume_var.value == 100
+
+    gui._adjust_volume(-105)
+    assert gui.player_state.volume == 0
+    assert gui.volume_var.value == 0
+
+
+def test_processing_state_updates_fullscreen_clip_button():
+    class DummyButton:
+        def config(self, **kwargs):
+            self.options = kwargs
+
+    gui = object.__new__(VideoClipperGUI)
+    gui.run_btn = DummyButton()
+    gui.fullscreen_run_btn = DummyButton()
+    gui.cancel_btn = DummyButton()
+
+    gui._set_ui_state(processing=True)
+    assert gui.fullscreen_run_btn.options["state"] == "disabled"
+
+    gui._set_ui_state(processing=False)
+    assert gui.fullscreen_run_btn.options["state"] == "normal"
+
+
+def test_browse_file_stops_preview_before_opening_dialog(monkeypatch):
+    events = []
+
+    class DummyRoot:
+        def focus_set(self):
+            pass
+
+    gui = object.__new__(VideoClipperGUI)
+    gui.stop_preview = lambda: events.append("stop")
+    gui.root = DummyRoot()
+    monkeypatch.setattr(
+        "video_clipper_gui.filedialog.askopenfilename",
+        lambda **_kwargs: events.append("dialog") or "",
+    )
+
+    gui.browse_file()
+
+    assert events == ["stop", "dialog"]

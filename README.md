@@ -27,6 +27,7 @@ Shortcuts are active whenever focus is not inside a text entry box (`Escape` alw
 - `Left` / `Right` — Seek `-5s` / `+5s`
 - `Shift+Left` / `Shift+Right` — Seek `-1s` / `+1s`
 - `Ctrl+Left` / `Ctrl+Right` — Seek `-30s` / `+30s`
+- `Up` / `Down` — Increase / decrease preview volume by `5%`
 - `[` / `]` — Decrease / increase playback speed (`0.25x` to `2.0x`)
 - `M` — Toggle mute
 - `F` / `F11` — Toggle fullscreen preview

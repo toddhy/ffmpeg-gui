@@ -415,6 +415,13 @@ class VideoClipperGUI:
                                         padx=6, pady=3, cursor="hand2",
                                         command=self._toggle_fullscreen_preview)
         self.fullscreen_btn.pack(side=tk.LEFT, padx=(6, 2))
+        self.fullscreen_run_btn = tk.Button(
+            self.preview_controls, text="START CLIPPING",
+            bg="#007acc", fg="#ffffff", activebackground="#005a9e",
+            activeforeground="#ffffff", font=("Segoe UI", 9, "bold"),
+            relief="flat", bd=0, padx=10, pady=4, cursor="hand2",
+            command=self.start_single_clip
+        )
         tk.Button(self.preview_controls, text="Set End Here", bg="#4a2e1a", fg="#ffd966",
                   activebackground="#724a27", activeforeground="#ffffff",
                   font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
@@ -756,6 +763,7 @@ class VideoClipperGUI:
     # ------------------------------------------------------------------
 
     def browse_file(self):
+        self.stop_preview()
         file_path = filedialog.askopenfilename(
             title="Select Video",
             filetypes=[("Video", "*.mp4 *.mkv *.avi *.mov *.webm *.flv *.wmv *.m4v"), ("All", "*.*")]
@@ -894,6 +902,8 @@ class VideoClipperGUI:
         self.root.bind("<Shift-Right>", lambda _e: self._on_shortcut_seek(1))
         self.root.bind("<Control-Left>", lambda _e: self._on_shortcut_seek(-30))
         self.root.bind("<Control-Right>", lambda _e: self._on_shortcut_seek(30))
+        self.root.bind("<Up>", lambda _e: self._on_shortcut_volume(1))
+        self.root.bind("<Down>", lambda _e: self._on_shortcut_volume(-1))
         self.root.bind("<bracketleft>", lambda _e: self._on_shortcut_rate(-1))
         self.root.bind("<bracketright>", lambda _e: self._on_shortcut_rate(1))
         self.root.bind("<m>", lambda _e: self._on_shortcut_mute())
@@ -925,6 +935,12 @@ class VideoClipperGUI:
         if self._focus_in_text_widget():
             return None
         self._cycle_playback_rate(direction)
+        return "break"
+
+    def _on_shortcut_volume(self, direction):
+        if self._focus_in_text_widget():
+            return None
+        self._adjust_volume(direction * 5)
         return "break"
 
     def _on_shortcut_mute(self):
@@ -985,6 +1001,11 @@ class VideoClipperGUI:
         if self.vlc_player.available:
             self.vlc_player.set_volume(vol)
 
+    def _adjust_volume(self, delta: int) -> None:
+        volume = max(0, min(100, self.player_state.volume + delta))
+        self.volume_var.set(volume)
+        self._on_volume_changed(volume)
+
     def _toggle_fullscreen_preview(self, _event=None):
         self._fullscreen_active = not self._fullscreen_active
         self.player_state.fullscreen = self._fullscreen_active
@@ -1008,11 +1029,13 @@ class VideoClipperGUI:
             self.main_frame.rowconfigure(self.preview_surface_row, weight=1)
             self.preview_surface.grid_configure(sticky="nsew", pady=0, padx=0)
             self.root.attributes("-fullscreen", True)
+            self.fullscreen_run_btn.pack(side=tk.LEFT, padx=(6, 2))
             if hasattr(self, "fullscreen_btn"):
                 self.fullscreen_btn.config(text="🗗 Exit Full")
             self.root.update_idletasks()
         else:
             self.root.attributes("-fullscreen", False)
+            self.fullscreen_run_btn.pack_forget()
             self.main_frame.configure(padding=self._pre_fullscreen_padding or "15")
             self.main_frame.rowconfigure(self.preview_surface_row, weight=0)
             self.preview_surface.grid_configure(sticky="ew", pady=(0, 6), padx=1)
@@ -1434,6 +1457,7 @@ class VideoClipperGUI:
         self.is_processing = processing
         state = tk.DISABLED if processing else tk.NORMAL
         self.run_btn.config(state=state)
+        self.fullscreen_run_btn.config(state=state)
         self.cancel_btn.config(state=tk.NORMAL if processing else tk.DISABLED)
 
     def log(self, message):
